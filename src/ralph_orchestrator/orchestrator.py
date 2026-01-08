@@ -584,6 +584,11 @@ class RalphOrchestrator:
             verbose=self.verbose
         )
         
+        # Check for rate limit response - handle before fallback attempts
+        if response.rate_limited:
+            await self._handle_rate_limit(response)
+            return False  # Mark iteration as failed, will retry after wait
+        
         if not response.success and len(self.adapters) > 1 and not self.stop_requested:
             # Try fallback adapters (skip if shutdown requested)
             for name, adapter in self.adapters.items():
@@ -652,6 +657,53 @@ class RalphOrchestrator:
         # Consider rollback after multiple failures
         if self.metrics.failed_iterations > 3:
             await self._rollback_checkpoint()
+    
+    async def _handle_rate_limit(self, response):
+        """Handle API rate limit by waiting until reset time.
+        
+        Args:
+            response: ToolResponse with rate_limited=True and optional retry_after
+        """
+        retry_after = response.retry_after
+        error_msg = response.error or "API rate limit exceeded"
+        
+        self.console.print_warning(f"\u26a0\ufe0f  {error_msg}")
+        
+        if retry_after:
+            now = datetime.now()
+            wait_seconds = (retry_after - now).total_seconds()
+            
+            if wait_seconds > 0:
+                self.console.print_info(f"\u23f3 \u9650\u989d\u5c06\u5728 {retry_after.strftime('%Y-%m-%d %H:%M:%S')} \u91cd\u7f6e")
+                self.console.print_info(f"\u7b49\u5f85 {int(wait_seconds)} \u79d2\u540e\u81ea\u52a8\u6062\u590d...")
+                
+                # Countdown display - update every 10 seconds
+                while wait_seconds > 0 and not self.stop_requested:
+                    mins, secs = divmod(int(wait_seconds), 60)
+                    hours, mins = divmod(mins, 60)
+                    
+                    if hours > 0:
+                        time_str = f"{hours:02d}:{mins:02d}:{secs:02d}"
+                    else:
+                        time_str = f"{mins:02d}:{secs:02d}"
+                    
+                    self.console.print_info(f"\u23f1\ufe0f  \u5269\u4f59\u7b49\u5f85\u65f6\u95f4: {time_str}")
+                    
+                    # Sleep for shorter interval as we get closer to reset
+                    sleep_time = min(10, wait_seconds)
+                    await asyncio.sleep(sleep_time)
+                    wait_seconds -= sleep_time
+                
+                if not self.stop_requested:
+                    self.console.print_success("\u2705 \u9650\u989d\u5df2\u91cd\u7f6e\uff0c\u6062\u590d\u8fed\u4ee3...")
+            else:
+                # Reset time already passed
+                self.console.print_info("\u91cd\u7f6e\u65f6\u95f4\u5df2\u8fc7\uff0c\u7acb\u5373\u91cd\u8bd5...")
+        else:
+            # No retry_after time - use default backoff
+            default_wait = 60
+            self.console.print_info(f"\u672a\u77e5\u91cd\u7f6e\u65f6\u95f4\uff0c\u7b49\u5f85 {default_wait} \u79d2\u540e\u91cd\u8bd5...")
+            await asyncio.sleep(default_wait)
     
     def _handle_error(self, error: Exception):
         """Handle iteration error."""

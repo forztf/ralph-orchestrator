@@ -7,7 +7,9 @@
 import asyncio
 import logging
 import os
+import re
 import signal
+from datetime import datetime
 from typing import Optional
 from .base import ToolAdapter, ToolResponse
 from ..error_formatter import ClaudeErrorFormatter
@@ -287,6 +289,20 @@ class ClaudeAdapter(ToolAdapter):
                             if hasattr(content_block, 'text'):
                                 # TextBlock
                                 text = content_block.text
+                                
+                                # Check for rate limit error in message content
+                                rate_limit_info = self._parse_rate_limit_error(text)
+                                if rate_limit_info:
+                                    retry_after, error_message = rate_limit_info
+                                    logger.warning(f"Rate limit detected in message. Reset at: {retry_after}")
+                                    return ToolResponse(
+                                        success=False,
+                                        output="",
+                                        error=error_message,
+                                        rate_limited=True,
+                                        retry_after=retry_after
+                                    )
+                                
                                 output_chunks.append(text)
 
                                 if self.verbose and text:
@@ -480,6 +496,19 @@ class ClaudeAdapter(ToolAdapter):
                     error="Execution cancelled by user"
                 )
 
+            # Check if this is a rate limit error (429)
+            rate_limit_info = self._parse_rate_limit_error(error_str)
+            if rate_limit_info:
+                retry_after, error_message = rate_limit_info
+                logger.warning(f"Rate limit exceeded. Reset at: {retry_after}")
+                return ToolResponse(
+                    success=False,
+                    output="",
+                    error=error_message,
+                    rate_limited=True,
+                    retry_after=retry_after
+                )
+
             # Use error formatter for user-friendly error messages
             error_msg = ClaudeErrorFormatter.format_error_from_exception(
                 iteration=kwargs.get('iteration', 0),
@@ -491,6 +520,38 @@ class ClaudeAdapter(ToolAdapter):
                 output="",
                 error=str(error_msg)
             )
+    
+    def _parse_rate_limit_error(self, error_str: str) -> Optional[tuple[datetime, str]]:
+        """Parse rate limit error to extract reset time.
+        
+        Args:
+            error_str: Error message string
+            
+        Returns:
+            Tuple of (retry_after_datetime, error_message) if rate limited, None otherwise
+        """
+        # Check for 429 rate limit error patterns
+        if "429" not in error_str:
+            return None
+        
+        # Pattern 1: Chinese format - "您的限额将在 2026-01-08 14:09:04 重置"
+        time_match = re.search(r'\u91cd\u7f6e.*?(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})', error_str)
+        if not time_match:
+            # Pattern 2: Direct datetime format
+            time_match = re.search(r'(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})', error_str)
+        
+        if time_match:
+            try:
+                retry_after = datetime.strptime(time_match.group(1), '%Y-%m-%d %H:%M:%S')
+                # Extract the original error message
+                msg_match = re.search(r'"message":\s*"([^"]+)"', error_str)
+                error_message = msg_match.group(1) if msg_match else "API rate limit exceeded"
+                return (retry_after, error_message)
+            except ValueError:
+                pass
+        
+        # Rate limited but couldn't parse time - return with None retry_after
+        return None
     
     def _calculate_cost(self, tokens: Optional[int], model: str = None) -> Optional[float]:
         """Calculate estimated cost based on tokens and model.

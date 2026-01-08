@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
 from pathlib import Path
+from datetime import datetime
 import asyncio
 
 
@@ -20,6 +21,8 @@ class ToolResponse:
     tokens_used: Optional[int] = None
     cost: Optional[float] = None
     metadata: Dict[str, Any] = None
+    rate_limited: bool = False  # Whether the request was rate limited (429)
+    retry_after: Optional[datetime] = None  # When the rate limit resets
     
     def __post_init__(self):
         if self.metadata is None:
