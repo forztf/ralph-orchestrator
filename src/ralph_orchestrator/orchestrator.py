@@ -15,9 +15,11 @@ from datetime import datetime
 from .adapters.base import ToolAdapter
 from .adapters.claude import ClaudeAdapter
 from .adapters.qchat import QChatAdapter
+from .adapters.kiro import KiroAdapter
 from .adapters.gemini import GeminiAdapter
 from .adapters.acp import ACPAdapter
-from .metrics import Metrics, CostTracker
+from .adapters.acp_models import ACPAdapterConfig
+from .metrics import Metrics, CostTracker, IterationStats, TriggerReason
 from .safety import SafetyGuard
 from .context import ContextManager
 from .output import RalphConsole
@@ -33,20 +35,8 @@ logger = logging.getLogger('ralph-orchestrator')
 class RalphOrchestrator:
     """Main orchestration loop for AI agents."""
 
-    def _normalize_primary_tool(self, tool: str) -> str:
-        """Normalize tool names and aliases."""
-        normalized = (tool or "").strip().lower()
-        if normalized == "q":
-            return "qchat"
-        return normalized
+    _KNOWN_ADAPTERS = ("acp", "claude", "gemini", "qchat", "kiro")
 
-    def _select_auto_primary_tool(self) -> str:
-        """Select a primary tool automatically from initialized adapters."""
-        for candidate in ("claude", "qchat", "gemini", "acp"):
-            if candidate in self.adapters:
-                return candidate
-        raise ValueError("No available tools for agent 'auto'")
-    
     def __init__(
         self,
         prompt_file_or_config = None,
@@ -59,10 +49,13 @@ class RalphOrchestrator:
         archive_dir: str = "./prompts/archive",
         verbose: bool = False,
         acp_agent: str = None,
-        acp_permission_mode: str = None
+        acp_permission_mode: str = None,
+        acp_agent_args: list[str] | None = None,
+        iteration_telemetry: bool = True,
+        output_preview_length: int = 500
     ):
         """Initialize the orchestrator.
-        
+
         Args:
             prompt_file_or_config: Path to prompt file or RalphConfig object
             primary_tool: Primary AI tool to use (claude, qchat, gemini)
@@ -75,17 +68,24 @@ class RalphOrchestrator:
             verbose: Enable verbose logging output
             acp_agent: ACP agent command (e.g., claude-code-acp, gemini)
             acp_permission_mode: ACP permission handling mode
+            iteration_telemetry: Enable per-iteration telemetry capture
+            output_preview_length: Max chars for output preview in telemetry
         """
         # Store ACP-specific settings
         self.acp_agent = acp_agent
         self.acp_permission_mode = acp_permission_mode
+        self.acp_agent_args = acp_agent_args or []
+        self._config = None
+        self.agent_priority: list[str] = []
         # Handle both config object and individual parameters
         if hasattr(prompt_file_or_config, 'prompt_file'):
             # It's a config object
             config = prompt_file_or_config
+            self._config = config
             self.prompt_file = Path(config.prompt_file)
             self.prompt_text = getattr(config, 'prompt_text', None)
             self.primary_tool = config.agent.value if hasattr(config.agent, 'value') else str(config.agent)
+            self.agent_priority = list(getattr(config, "agent_priority", []) or [])
             self.max_iterations = config.max_iterations
             self.max_runtime = config.max_runtime
             self.track_costs = hasattr(config, 'max_cost') and config.max_cost > 0
@@ -93,11 +93,14 @@ class RalphOrchestrator:
             self.checkpoint_interval = config.checkpoint_interval
             self.archive_dir = Path(config.archive_dir if hasattr(config, 'archive_dir') else archive_dir)
             self.verbose = config.verbose if hasattr(config, 'verbose') else False
+            self.iteration_telemetry = getattr(config, 'iteration_telemetry', True)
+            self.output_preview_length = getattr(config, 'output_preview_length', 500)
         else:
             # Individual parameters
             self.prompt_file = Path(prompt_file_or_config if prompt_file_or_config else "PROMPT.md")
             self.prompt_text = None
             self.primary_tool = primary_tool
+            self.agent_priority = []
             self.max_iterations = max_iterations
             self.max_runtime = max_runtime
             self.track_costs = track_costs
@@ -105,9 +108,14 @@ class RalphOrchestrator:
             self.checkpoint_interval = checkpoint_interval
             self.archive_dir = Path(archive_dir)
             self.verbose = verbose
-        
+            self.iteration_telemetry = iteration_telemetry
+            self.output_preview_length = output_preview_length
+
         # Initialize components
         self.metrics = Metrics()
+        self.iteration_stats = IterationStats(
+            max_preview_length=self.output_preview_length
+        ) if self.iteration_telemetry else None
         self.cost_tracker = CostTracker() if track_costs else None
         self.safety_guard = SafetyGuard(max_iterations, max_runtime, max_cost)
         self.context_manager = ContextManager(self.prompt_file, prompt_text=self.prompt_text)
@@ -115,12 +123,12 @@ class RalphOrchestrator:
         
         # Initialize adapters
         self.adapters = self._initialize_adapters()
-
-        self.primary_tool = self._normalize_primary_tool(self.primary_tool)
         if self.primary_tool == "auto":
-            self.primary_tool = self._select_auto_primary_tool()
-
-        self.current_adapter = self.adapters.get(self.primary_tool)
+            self.current_adapter = self._select_auto_adapter()
+            # Record resolved tool name for telemetry/cost tracking
+            self.primary_tool = self.current_adapter.name
+        else:
+            self.current_adapter = self.adapters.get(self.primary_tool)
         
         if not self.current_adapter:
             logger.error(f"DEBUG: primary_tool={self.primary_tool}, adapters={list(self.adapters.keys())}")
@@ -145,60 +153,176 @@ class RalphOrchestrator:
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         Path(".agent").mkdir(exist_ok=True)
         
-        logger.info(f"Ralph Orchestrator initialized with {self.primary_tool}")
+        logger.info(f"Ralph Orchestrator initialized with {primary_tool}")
     
     def _initialize_adapters(self) -> Dict[str, ToolAdapter]:
         """Initialize available adapters."""
-        adapters = {}
+        adapters: Dict[str, ToolAdapter] = {}
 
-        # Try to initialize each adapter
-        try:
-            adapter = ClaudeAdapter(verbose=self.verbose)
-            if adapter.available:
-                adapters['claude'] = adapter
-                logger.info("Claude adapter initialized")
-            else:
-                logger.warning("Claude SDK not available")
-        except Exception as e:
-            logger.warning(f"Claude adapter error: {e}")
+        # Resolve configured adapter order (used for both selection and fallback ordering).
+        desired_order = self._resolve_agent_priority()
 
-        try:
-            adapter = QChatAdapter()
-            if adapter.available:
-                adapters['qchat'] = adapter
-                logger.info("Q Chat adapter initialized")
-            else:
-                logger.warning("Q Chat CLI not available")
-        except Exception as e:
-            logger.warning(f"Q Chat adapter error: {e}")
+        # Try to initialize each adapter (in priority order).
+        for name in desired_order:
+            if not self._adapter_enabled(name):
+                logger.info("Adapter disabled via config: %s", name)
+                continue
 
-        try:
-            adapter = GeminiAdapter()
-            if adapter.available:
-                adapters['gemini'] = adapter
-                logger.info("Gemini adapter initialized")
-            else:
-                logger.warning("Gemini CLI not available")
-        except Exception as e:
-            logger.warning(f"Gemini adapter error: {e}")
+            if name == "claude":
+                try:
+                    adapter = ClaudeAdapter(verbose=self.verbose)
+                    if adapter.available:
+                        adapters["claude"] = adapter
+                        logger.info("Claude adapter initialized")
+                    else:
+                        logger.warning("Claude SDK not available")
+                except Exception as e:
+                    logger.warning(f"Claude adapter error: {e}")
+                continue
 
-        # Initialize ACP adapter with CLI parameters
-        try:
-            acp_kwargs = {}
-            if self.acp_agent:
-                acp_kwargs['agent_command'] = self.acp_agent
-            if self.acp_permission_mode:
-                acp_kwargs['permission_mode'] = self.acp_permission_mode
-            adapter = ACPAdapter(**acp_kwargs)
-            if adapter.available:
-                adapters['acp'] = adapter
-                logger.info(f"ACP adapter initialized (agent: {adapter.agent_command})")
-            else:
-                logger.warning("ACP agent not available")
-        except Exception as e:
-            logger.warning(f"ACP adapter error: {e}")
+            if name == "qchat":
+                try:
+                    adapter = QChatAdapter()
+                    if adapter.available:
+                        adapters["qchat"] = adapter
+                        logger.info("Q Chat adapter initialized")
+                    else:
+                        logger.warning("Q Chat CLI not available")
+                except Exception as e:
+                    logger.warning(f"Q Chat adapter error: {e}")
+                continue
+
+            if name == "kiro":
+                try:
+                    adapter = KiroAdapter()
+                    if adapter.available:
+                        adapters["kiro"] = adapter
+                        logger.info("Kiro adapter initialized")
+                    else:
+                        logger.warning("Kiro CLI not available")
+                except Exception as e:
+                    logger.warning(f"Kiro adapter error: {e}")
+                continue
+
+            if name == "gemini":
+                try:
+                    adapter = GeminiAdapter()
+                    if adapter.available:
+                        adapters["gemini"] = adapter
+                        logger.info("Gemini adapter initialized")
+                    else:
+                        logger.warning("Gemini CLI not available")
+                except Exception as e:
+                    logger.warning(f"Gemini adapter error: {e}")
+                continue
+
+            if name == "acp":
+                try:
+                    adapter = self._init_acp_adapter()
+                    if adapter and adapter.available:
+                        adapters["acp"] = adapter
+                        logger.info("ACP adapter initialized (agent: %s)", getattr(adapter, "agent_command", "unknown"))
+                    else:
+                        logger.warning("ACP agent not available")
+                except Exception as e:
+                    logger.warning(f"ACP adapter error: {e}")
+                continue
 
         return adapters
+
+    def _normalize_agent_name(self, name: str) -> str:
+        """Normalize user-facing agent names to internal adapter keys."""
+        name = (name or "").strip().lower()
+        mapping = {
+            "codex": "acp",
+            "acp": "acp",
+            "claude": "claude",
+            "gemini": "gemini",
+            "q": "qchat",
+            "qchat": "qchat",
+            "kiro": "kiro",
+            "kiro-cli": "kiro",
+        }
+        return mapping.get(name, name)
+
+    def _resolve_agent_priority(self) -> list[str]:
+        """Compute adapter initialization/fallback order."""
+        raw = self.agent_priority or []
+        normalized: list[str] = []
+        seen: set[str] = set()
+
+        for item in raw:
+            n = self._normalize_agent_name(str(item))
+            if n in self._KNOWN_ADAPTERS and n not in seen:
+                normalized.append(n)
+                seen.add(n)
+
+        # Always include any remaining known adapters (stable default ordering)
+        for n in ("claude", "kiro", "qchat", "gemini", "acp"):
+            if n not in seen:
+                normalized.append(n)
+                seen.add(n)
+
+        return normalized
+
+    def _adapter_enabled(self, name: str) -> bool:
+        """Return whether an adapter is enabled in config (defaults to True)."""
+        if not self._config or not hasattr(self._config, "get_adapter_config"):
+            return True
+
+        # Map internal key -> config key for adapter section
+        if name == "qchat":
+            # Support both "q" and "qchat" config keys
+            for key in ("qchat", "q"):
+                cfg = self._config.get_adapter_config(key)
+                if cfg and getattr(cfg, "enabled", True) is False:
+                    return False
+            return True
+
+        cfg = self._config.get_adapter_config(name)
+        return getattr(cfg, "enabled", True)
+
+    def _init_acp_adapter(self) -> ACPAdapter | None:
+        """Initialize ACP adapter using config defaults + CLI overrides."""
+        kwargs: dict[str, Any] = {}
+
+        # Pull defaults from config.adapters.acp.tool_permissions when available.
+        if self._config and hasattr(self._config, "get_adapter_config"):
+            adapter_cfg = self._config.get_adapter_config("acp")
+            try:
+                acp_cfg = ACPAdapterConfig.from_adapter_config(adapter_cfg)
+                kwargs.update(
+                    agent_command=acp_cfg.agent_command,
+                    agent_args=acp_cfg.agent_args,
+                    timeout=acp_cfg.timeout,
+                    permission_mode=acp_cfg.permission_mode,
+                    permission_allowlist=acp_cfg.permission_allowlist,
+                )
+            except Exception as e:
+                logger.debug("Failed to parse ACP adapter config from ralph.yml: %s", e)
+
+        # CLI overrides take precedence.
+        if self.acp_agent:
+            kwargs["agent_command"] = self.acp_agent
+        if self.acp_permission_mode:
+            kwargs["permission_mode"] = self.acp_permission_mode
+        if self.acp_agent_args:
+            kwargs["agent_args"] = self.acp_agent_args
+
+        # Propagate verbose mode to ACP adapter for streaming output.
+        kwargs["verbose"] = bool(self.verbose)
+
+        return ACPAdapter(**kwargs)
+
+    def _select_auto_adapter(self) -> ToolAdapter:
+        """Select an adapter when primary_tool is 'auto'."""
+        desired_order = self._resolve_agent_priority()
+        for name in desired_order:
+            adapter = self.adapters.get(name)
+            if adapter is not None:
+                return adapter
+
+        raise ValueError("No available adapters found for auto mode")
     
     def _signal_handler(self, signum, frame):
         """Handle shutdown signals with subprocess-first cleanup.
@@ -332,15 +456,25 @@ class RalphOrchestrator:
                 self.console.print_success("Task completion marker detected - stopping orchestration")
                 break
             
+            # Determine trigger reason BEFORE incrementing iteration
+            trigger_reason = self._determine_trigger_reason()
+
             # Execute iteration
             self.metrics.iterations += 1
             self.console.print_iteration_header(self.metrics.iterations)
             logger.info(f"Starting iteration {self.metrics.iterations}")
-            
+
+            # Record iteration timing
+            iteration_start = time.time()
+            iteration_success = False
+            iteration_error = ""
+            loop_detected = False
+
             try:
                 success = await self._aexecute_iteration()
 
                 if success:
+                    iteration_success = True
                     self.metrics.successful_iterations += 1
                     self.console.print_success(
                         f"Iteration {self.metrics.iterations} completed successfully"
@@ -352,13 +486,14 @@ class RalphOrchestrator:
 
                         # Check for loop (repeated similar outputs)
                         if self.safety_guard.detect_loop(self.last_response_output):
+                            loop_detected = True
                             self.console.print_warning(
                                 "Loop detected - agent producing repetitive outputs"
                             )
                             logger.warning("Breaking loop due to repetitive agent outputs")
-                            break
                 else:
                     self.metrics.failed_iterations += 1
+                    iteration_error = "Iteration failed"
                     self.console.print_warning(
                         f"Iteration {self.metrics.iterations} failed"
                     )
@@ -374,8 +509,45 @@ class RalphOrchestrator:
             except Exception as e:
                 logger.warning(f"Error in iteration: {e}")
                 self.metrics.errors += 1
+                iteration_error = str(e)
                 self.console.print_error(f"Error in iteration: {e}")
                 self._handle_error(e)
+
+            # Record per-iteration telemetry
+            iteration_duration = time.time() - iteration_start
+
+            # Extract cost/tokens from the latest usage if available
+            iteration_tokens = 0
+            iteration_cost = 0.0
+            if self.cost_tracker and self.cost_tracker.usage_history:
+                latest_usage = self.cost_tracker.usage_history[-1]
+                # Only use if this usage is from this iteration (recent timestamp)
+                if latest_usage.get("timestamp", 0) >= iteration_start:
+                    iteration_tokens = latest_usage.get("input_tokens", 0) + latest_usage.get("output_tokens", 0)
+                    iteration_cost = latest_usage.get("cost", 0.0)
+
+            # Record per-iteration telemetry if enabled
+            if self.iteration_stats:
+                # Get output preview (truncated to configured length)
+                output_preview = ""
+                if self.last_response_output:
+                    preview_len = self.output_preview_length
+                    output_preview = self.last_response_output[:preview_len] if len(self.last_response_output) > preview_len else self.last_response_output
+
+                self.iteration_stats.record_iteration(
+                    iteration=self.metrics.iterations,
+                    duration=iteration_duration,
+                    success=iteration_success,
+                    error=iteration_error,
+                    trigger_reason=trigger_reason,
+                    output_preview=output_preview,
+                    tokens_used=iteration_tokens,
+                    cost=iteration_cost,
+                )
+
+            # Break loop if detected (after recording telemetry)
+            if loop_detected:
+                break
             
             # Brief pause between iterations
             await asyncio.sleep(2)
@@ -559,6 +731,10 @@ class RalphOrchestrator:
         """Reset the orchestrator state."""
         logger.info("Resetting orchestrator state")
         self.metrics = Metrics()
+        if self.iteration_telemetry:
+            self.iteration_stats = IterationStats(
+                max_preview_length=self.output_preview_length
+            )
         if self.cost_tracker:
             self.cost_tracker = CostTracker()
         self.context_manager.reset()
@@ -593,24 +769,36 @@ class RalphOrchestrator:
             for tool, cost in self.cost_tracker.costs_by_tool.items():
                 self.console.print_info(f"  {tool}: ${cost:.4f}")
 
-        # Save metrics to file
+        # Save metrics to file with enhanced per-iteration telemetry
         metrics_dir = Path(".agent") / "metrics"
         metrics_dir.mkdir(parents=True, exist_ok=True)
         metrics_file = metrics_dir / f"metrics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        metrics_data = {
-            "iterations": self.metrics.iterations,
-            "successful": self.metrics.successful_iterations,
-            "failed": self.metrics.failed_iterations,
-            "errors": self.metrics.errors,
-            "checkpoints": self.metrics.checkpoints,
-            "rollbacks": self.metrics.rollbacks,
-        }
 
-        if self.cost_tracker:
-            metrics_data["cost"] = {
-                "total": self.cost_tracker.total_cost,
-                "by_tool": self.cost_tracker.costs_by_tool
+        # Build enhanced metrics data structure
+        metrics_data = {
+            # Summary section (backward compatible)
+            "summary": {
+                "iterations": self.metrics.iterations,
+                "successful": self.metrics.successful_iterations,
+                "failed": self.metrics.failed_iterations,
+                "errors": self.metrics.errors,
+                "checkpoints": self.metrics.checkpoints,
+                "rollbacks": self.metrics.rollbacks,
+            },
+            # Per-iteration details (if telemetry enabled)
+            "iterations": self.iteration_stats.iterations if self.iteration_stats else [],
+            # Cost tracking
+            "cost": {
+                "total": self.cost_tracker.total_cost if self.cost_tracker else 0,
+                "by_tool": self.cost_tracker.costs_by_tool if self.cost_tracker else {},
+                "history": self.cost_tracker.usage_history if self.cost_tracker else [],
+            },
+            # Analysis metrics (if telemetry enabled)
+            "analysis": {
+                "avg_iteration_duration": self.iteration_stats.get_average_duration() if self.iteration_stats else 0,
+                "success_rate": self.iteration_stats.get_success_rate() if self.iteration_stats else 0,
             }
+        }
 
         metrics_file.write_text(json.dumps(metrics_data, indent=2))
         self.console.print_success(f"Metrics saved to {metrics_file}")
@@ -694,8 +882,43 @@ class RalphOrchestrator:
             logger.warning(f"Error checking completion marker: {e}")
             return False
 
+    def _determine_trigger_reason(self) -> str:
+        """Determine why this iteration is being triggered.
+
+        Analyzes the current orchestrator state to determine the reason
+        for triggering a new iteration. This is used for per-iteration
+        telemetry to understand orchestration patterns.
+
+        Returns:
+            str: The trigger reason value from TriggerReason enum.
+        """
+        # First iteration is always INITIAL
+        if self.metrics.iterations == 0:
+            return TriggerReason.INITIAL.value
+
+        # Check if we're in recovery mode (recent failures)
+        # Recovery if the last iteration failed and we've had multiple failures
+        if self.metrics.failed_iterations > 0:
+            # If failures are increasing relative to successes, we're recovering
+            recent_failure_rate = self.metrics.failed_iterations / max(1, self.metrics.iterations)
+            if recent_failure_rate > 0.5:
+                return TriggerReason.RECOVERY.value
+
+        # Check if previous iteration was successful
+        # The iteration counter has already been incremented by the time we check
+        # So we compare successful iterations to iterations - 1 (previous)
+        if self.metrics.successful_iterations == self.metrics.iterations - 1:
+            return TriggerReason.PREVIOUS_SUCCESS.value
+
+        # Default: task is incomplete and we're continuing
+        return TriggerReason.TASK_INCOMPLETE.value
+
     def _reload_prompt(self):
-        """Reload the prompt file to pick up any changes."""
+        """Reload the prompt file to pick up any changes.
+        
+        Note:
+            Used by external web monitor to reload prompt state on user request.
+        """
         logger.info("Reloading prompt file due to external update")
         # The context manager will automatically reload on next get_prompt() call
         # Clear the context manager's cache to force reload

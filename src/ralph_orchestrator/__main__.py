@@ -29,6 +29,44 @@ from .output import RalphConsole
 _console = RalphConsole()
 
 
+def _apply_codex_shortcut(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Apply --codex shortcut flags to ACP CLI args.
+
+    --codex is a convenience flag equivalent to:
+      --agent acp --acp-agent codex-acp
+
+    It also defaults permission mode to interactive unless explicitly set.
+    """
+    if not getattr(args, "codex", False):
+        return
+
+    # --codex implies ACP mode; reject conflicting explicit agent selection.
+    if getattr(args, "agent", "auto") not in ("auto", "acp"):
+        parser.error("--codex requires --agent auto or acp (or omit -a/--agent)")
+
+    args.agent = "acp"
+
+    if getattr(args, "acp_agent", None) is None:
+        args.acp_agent = "codex-acp"
+
+    if getattr(args, "acp_permission_mode", None) is None:
+        args.acp_permission_mode = getattr(args, "codex_permission_mode", None) or "interactive"
+
+    # Optionally push Codex config overrides into the ACP agent args (codex-acp supports -c key=value).
+    # Ensure agent_args exists (argparse.REMAINDER yields list, but keep it defensive).
+    if not hasattr(args, "agent_args") or args.agent_args is None:
+        args.agent_args = []
+
+    codex_model = getattr(args, "codex_model", None)
+    if codex_model:
+        args.agent_args.extend(["-c", f"model=\"{codex_model}\""])
+
+    codex_reasoning = getattr(args, "codex_reasoning_effort", None)
+    if codex_reasoning:
+        # Codex config key is `model_reasoning_effort` (NOT the ACP session config option id).
+        args.agent_args.extend(["-c", f"model_reasoning_effort=\"{codex_reasoning}\""])
+
+
 def init_project():
     """Initialize a new Ralph project."""
     _console.print_status("Initializing Ralph project...")
@@ -67,6 +105,14 @@ def init_project():
         with open("ralph.yml", "w") as f:
             f.write("""# Ralph Orchestrator Configuration
 agent: auto
+# Agent selection + fallback ordering (used when agent=auto, and for fallback order)
+# Valid values: acp, claude, gemini, qchat (aliases: codex->acp, q->qchat)
+agent_priority:
+  - claude
+  - kiro
+  - gemini
+  - qchat
+  - acp
 prompt_file: PROMPT.md
 max_iterations: 100
 max_runtime: 14400
@@ -75,6 +121,9 @@ verbose: false
 # Adapter configurations
 adapters:
   claude:
+    enabled: true
+    timeout: 300
+  kiro:
     enabled: true
     timeout: 300
   q:
@@ -271,9 +320,11 @@ def generate_prompt_with_agent(rough_ideas: List[str], agent: str = "auto", outp
         "c": "claude",
         "g": "gemini", 
         "q": "qchat",
+        "k": "kiro",
         "claude": "claude",
         "gemini": "gemini",
         "qchat": "qchat",
+        "kiro": "kiro",
         "auto": "auto"
     }
     agent = agent_name_map.get(agent, agent)
@@ -334,6 +385,7 @@ IMPORTANT:
     try:
         from .adapters.claude import ClaudeAdapter
         from .adapters.qchat import QChatAdapter
+        from .adapters.kiro import KiroAdapter
         from .adapters.gemini import GeminiAdapter
     except ImportError:
         pass
@@ -370,6 +422,19 @@ IMPORTANT:
         except Exception as e:
             if agent != "auto":
                 _console.print_error(f"Gemini adapter failed: {e}")
+
+    if not success and (agent == "kiro" or agent == "auto"):
+        try:
+            adapter = KiroAdapter()
+            if adapter.available:
+                result = adapter.execute(generation_prompt)
+                if result.success:
+                    success = True
+                    # Check if the file was created
+                    return Path(output_file).exists()
+        except Exception as e:
+            if agent != "auto":
+                _console.print_error(f"Kiro adapter failed: {e}")
 
     if not success and (agent == "qchat" or agent == "auto"):
         try:
@@ -455,9 +520,9 @@ Examples:
     )
     prompt_parser.add_argument(
         '-a', '--agent',
-        choices=['claude', 'c', 'gemini', 'g', 'qchat', 'q', 'auto'],
+        choices=['claude', 'c', 'gemini', 'g', 'qchat', 'q', 'kiro', 'k', 'auto'],
         default='auto',
-        help='AI agent to use: claude/c, gemini/g, qchat/q, auto (default: auto)'
+        help='AI agent to use: claude/c, gemini/g, qchat/q, kiro/k, auto (default: auto)'
     )
     
     # Run command (default) - add all the run options
@@ -472,8 +537,8 @@ Examples:
         
         p.add_argument(
             "-a", "--agent",
-            choices=["claude", "q", "gemini", "acp", "auto"],
-            default="auto",
+            choices=["claude", "q", "gemini", "kiro", "acp", "auto"],
+            default=None,
             help="AI agent to use (default: auto)"
         )
 
@@ -489,10 +554,36 @@ Examples:
             default=None,
             help="ACP permission mode (default: auto_approve)"
         )
+
+        p.add_argument(
+            "--codex",
+            action="store_true",
+            help="Shortcut for --agent acp --acp-agent codex-acp (Codex via ACP)",
+        )
+
+        p.add_argument(
+            "--codex-permission-mode",
+            choices=["auto_approve", "deny_all", "allowlist", "interactive"],
+            default=None,
+            help="Permission mode shortcut for --codex (default: interactive)",
+        )
+
+        p.add_argument(
+            "--codex-model",
+            default=None,
+            help="Model to use with --codex (passed to codex-acp as -c model=...)",
+        )
+
+        p.add_argument(
+            "--codex-reasoning-effort",
+            choices=["low", "medium", "high", "xhigh"],
+            default=None,
+            help="Reasoning effort to use with --codex (passed to codex-acp as -c model_reasoning_effort=...)",
+        )
         
         p.add_argument(
             "-P", "--prompt-file",
-            default=DEFAULT_PROMPT_FILE,
+            default=None,
             dest="prompt",
             help=f"Prompt file (default: {DEFAULT_PROMPT_FILE})"
         )
@@ -506,7 +597,7 @@ Examples:
         p.add_argument(
             "-i", "--iterations", "--max-iterations",
             type=int,
-            default=DEFAULT_MAX_ITERATIONS,
+            default=None,
             dest="max_iterations",
             help=f"Maximum iterations (default: {DEFAULT_MAX_ITERATIONS})"
         )
@@ -514,7 +605,7 @@ Examples:
         p.add_argument(
             "-t", "--time", "--max-runtime",
             type=int,
-            default=DEFAULT_MAX_RUNTIME,
+            default=None,
             dest="max_runtime",
             help=f"Maximum runtime in seconds (default: {DEFAULT_MAX_RUNTIME})"
         )
@@ -535,56 +626,56 @@ Examples:
         p.add_argument(
             "--max-tokens",
             type=int,
-            default=DEFAULT_MAX_TOKENS,
+            default=None,
             help=f"Maximum total tokens (default: {DEFAULT_MAX_TOKENS})"
         )
         
         p.add_argument(
             "--max-cost",
             type=float,
-            default=DEFAULT_MAX_COST,
+            default=None,
             help=f"Maximum cost in USD (default: {DEFAULT_MAX_COST})"
         )
         
         p.add_argument(
             "--context-window",
             type=int,
-            default=DEFAULT_CONTEXT_WINDOW,
+            default=None,
             help=f"Context window size (default: {DEFAULT_CONTEXT_WINDOW})"
         )
         
         p.add_argument(
             "--context-threshold",
             type=float,
-            default=DEFAULT_CONTEXT_THRESHOLD,
+            default=None,
             help=f"Context summarization threshold (default: {DEFAULT_CONTEXT_THRESHOLD})"
         )
         
         p.add_argument(
             "--checkpoint-interval",
             type=int,
-            default=DEFAULT_CHECKPOINT_INTERVAL,
+            default=None,
             help=f"Git checkpoint interval (default: {DEFAULT_CHECKPOINT_INTERVAL})"
         )
         
         p.add_argument(
             "--retry-delay",
             type=int,
-            default=DEFAULT_RETRY_DELAY,
+            default=None,
             help=f"Retry delay on errors (default: {DEFAULT_RETRY_DELAY})"
         )
         
         p.add_argument(
             "--metrics-interval",
             type=int,
-            default=DEFAULT_METRICS_INTERVAL,
+            default=None,
             help=f"Metrics logging interval (default: {DEFAULT_METRICS_INTERVAL})"
         )
         
         p.add_argument(
             "--max-prompt-size",
             type=int,
-            default=DEFAULT_MAX_PROMPT_SIZE,
+            default=None,
             help=f"Max prompt file size (default: {DEFAULT_MAX_PROMPT_SIZE})"
         )
         
@@ -621,6 +712,9 @@ Examples:
     
     # Parse arguments
     args = parser.parse_args()
+
+    # Apply convenience shortcuts (may adjust args.agent/acp settings)
+    _apply_codex_shortcut(args, parser)
     
     # Handle commands
     command = args.command if args.command else 'run'
@@ -657,50 +751,125 @@ Examples:
         "c": AgentType.CLAUDE,
         "q": AgentType.Q,
         "qchat": AgentType.Q,
+        "kiro": AgentType.KIRO,
+        "k": AgentType.KIRO,
         "gemini": AgentType.GEMINI,
         "g": AgentType.GEMINI,
         "acp": AgentType.ACP,
         "auto": AgentType.AUTO
     }
     
-    # Create config - load from YAML if provided, otherwise use CLI args
-    if args.config:
+    # Create config - load from YAML if provided, otherwise use CLI args.
+    # If no --config is provided, auto-load ./ralph.yml when present.
+    auto_config_path: str | None = None
+    if not getattr(args, "config", None) and Path("ralph.yml").exists():
+        auto_config_path = "ralph.yml"
+
+    config_path = getattr(args, "config", None) or auto_config_path
+
+    if config_path:
         try:
-            config = RalphConfig.from_yaml(args.config)
-            # Override with any CLI arguments that were explicitly provided
-            if hasattr(args, 'agent') and args.agent != 'auto':
+            config = RalphConfig.from_yaml(config_path)
+            if auto_config_path and config_path == auto_config_path:
+                _console.print_info(f"Using config: {config_path}")
+            
+            # Override with any CLI arguments that were explicitly provided (not None)
+            if hasattr(args, 'agent') and args.agent is not None:
                 config.agent = agent_map[args.agent]
-            if hasattr(args, 'verbose') and args.verbose:
-                config.verbose = args.verbose
-            if hasattr(args, 'dry_run') and args.dry_run:
-                config.dry_run = args.dry_run
+            
+            # Map simple value arguments
+            value_args = {
+                'prompt': 'prompt_file',
+                'prompt_text': 'prompt_text',
+                'max_iterations': 'max_iterations',
+                'max_runtime': 'max_runtime',
+                'checkpoint_interval': 'checkpoint_interval',
+                'retry_delay': 'retry_delay',
+                'max_tokens': 'max_tokens',
+                'max_cost': 'max_cost',
+                'context_window': 'context_window',
+                'context_threshold': 'context_threshold',
+                'metrics_interval': 'metrics_interval',
+                'max_prompt_size': 'max_prompt_size'
+            }
+            
+            for arg_name, config_name in value_args.items():
+                if hasattr(args, arg_name) and getattr(args, arg_name) is not None:
+                    setattr(config, config_name, getattr(args, arg_name))
+            
+            # Handle boolean flags (flags override config)
+            if args.verbose:
+                config.verbose = True
+            if args.dry_run:
+                config.dry_run = True
+            if args.allow_unsafe_paths:
+                config.allow_unsafe_paths = True
+                
+            # Handle "no-" flags (if flag is set, feature is disabled)
+            if args.no_git:
+                config.git_checkpoint = False
+            if args.no_archive:
+                config.archive_prompts = False
+            if args.no_metrics:
+                config.enable_metrics = False
+
+            # Merge agent args if provided
+            if hasattr(args, 'agent_args') and args.agent_args:
+                config.agent_args = args.agent_args
+
         except Exception as e:
             _console.print_error(f"Error loading config file: {e}")
             sys.exit(1)
     else:
-        # Create config from CLI arguments
-        config = RalphConfig(
-            agent=agent_map[args.agent],
-            prompt_file=args.prompt,
-            prompt_text=args.prompt_text,
-            max_iterations=args.max_iterations,
-            max_runtime=args.max_runtime,
-            checkpoint_interval=args.checkpoint_interval,
-            retry_delay=args.retry_delay,
-            archive_prompts=not args.no_archive,
-            git_checkpoint=not args.no_git,
-            verbose=args.verbose,
-            dry_run=args.dry_run,
-            max_tokens=args.max_tokens,
-            max_cost=args.max_cost,
-            context_window=args.context_window,
-            context_threshold=args.context_threshold,
-            metrics_interval=args.metrics_interval,
-            enable_metrics=not args.no_metrics,
-            max_prompt_size=args.max_prompt_size,
-            allow_unsafe_paths=args.allow_unsafe_paths,
-            agent_args=args.agent_args if hasattr(args, 'agent_args') else []
-        )
+        # Create config from CLI arguments, using defaults for None values
+        # We construct a dict of non-None arguments to pass to RalphConfig
+        # RalphConfig has defaults for all fields, so we only pass what we have
+        
+        config_kwargs = {}
+        
+        # Map arguments to config fields
+        if hasattr(args, 'agent') and args.agent is not None:
+            config_kwargs['agent'] = agent_map[args.agent]
+        
+        value_args = {
+            'prompt': 'prompt_file',
+            'prompt_text': 'prompt_text',
+            'max_iterations': 'max_iterations',
+            'max_runtime': 'max_runtime',
+            'checkpoint_interval': 'checkpoint_interval',
+            'retry_delay': 'retry_delay',
+            'max_tokens': 'max_tokens',
+            'max_cost': 'max_cost',
+            'context_window': 'context_window',
+            'context_threshold': 'context_threshold',
+            'metrics_interval': 'metrics_interval',
+            'max_prompt_size': 'max_prompt_size'
+        }
+        
+        for arg_name, config_name in value_args.items():
+            if hasattr(args, arg_name) and getattr(args, arg_name) is not None:
+                config_kwargs[config_name] = getattr(args, arg_name)
+        
+        # Handle booleans - RalphConfig defaults are mostly safe, but we should be explicit
+        if args.verbose:
+            config_kwargs['verbose'] = True
+        if args.dry_run:
+            config_kwargs['dry_run'] = True
+        if args.allow_unsafe_paths:
+            config_kwargs['allow_unsafe_paths'] = True
+            
+        if args.no_git:
+            config_kwargs['git_checkpoint'] = False
+        if args.no_archive:
+            config_kwargs['archive_prompts'] = False
+        if args.no_metrics:
+            config_kwargs['enable_metrics'] = False
+            
+        if hasattr(args, 'agent_args') and args.agent_args:
+            config_kwargs['agent_args'] = args.agent_args
+            
+        # Instantiate with gathered arguments
+        config = RalphConfig(**config_kwargs)
 
     # Validate prompt source exists and has content (before dry-run check)
     if config.prompt_text is not None:
@@ -761,6 +930,7 @@ Examples:
             "q": "qchat",
             "claude": "claude",
             "gemini": "gemini",
+            "kiro": "kiro",
             "acp": "acp",
             "auto": "auto"
         }
@@ -769,6 +939,7 @@ Examples:
         # Pass ACP-specific CLI arguments if using ACP adapter
         acp_agent = getattr(args, 'acp_agent', None)
         acp_permission_mode = getattr(args, 'acp_permission_mode', None)
+        acp_agent_args = getattr(args, 'agent_args', None)
 
         # Pass full config to orchestrator so prompt_text is available
         orchestrator = RalphOrchestrator(
@@ -781,7 +952,8 @@ Examples:
             checkpoint_interval=config.checkpoint_interval,
             verbose=config.verbose,
             acp_agent=acp_agent,
-            acp_permission_mode=acp_permission_mode
+            acp_permission_mode=acp_permission_mode,
+            acp_agent_args=acp_agent_args,
         )
 
         # Enable all tools for Claude adapter (including WebSearch)

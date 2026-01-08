@@ -5,7 +5,6 @@
 
 import unittest
 from unittest.mock import patch, MagicMock
-import os
 
 from ralph_orchestrator.adapters.base import ToolAdapter, ToolResponse
 from ralph_orchestrator.adapters.claude import ClaudeAdapter
@@ -116,9 +115,9 @@ class TestQChatAdapter(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=0)
         
         QChatAdapter()
-        expected_which = "where" if os.name == "nt" else "which"
+        # Note: availability check uses 'which q'
         mock_run.assert_called_with(
-            [expected_which, "q"],
+            ["which", "q"],
             capture_output=True,
             timeout=5,
             text=True
@@ -141,20 +140,14 @@ class TestQChatAdapter(unittest.TestCase):
         # Mock stdout and stderr with fileno() support
         mock_stdout = MagicMock()
         mock_stdout.fileno.return_value = 3  # Valid file descriptor
-        if os.name == "nt":
-            mock_stdout.readline.side_effect = ["Q Chat response", ""]
-        else:
-            # The _read_available method will be called multiple times
-            # Return data on first read, then empty strings
-            # Also need a value for the final read when process completes
-            mock_stdout.read.side_effect = ["Q Chat response", "", "", "", ""]
+        # The _read_available method will be called multiple times
+        # Return data on first read, then empty strings
+        # Also need a value for the final read when process completes
+        mock_stdout.read.side_effect = ["Q Chat response", "", "", "", ""]
         
         mock_stderr = MagicMock()
         mock_stderr.fileno.return_value = 4  # Valid file descriptor
-        if os.name == "nt":
-            mock_stderr.readline.side_effect = ["", ""]
-        else:
-            mock_stderr.read.side_effect = ["", "", "", "", ""]
+        mock_stderr.read.side_effect = ["", "", "", "", ""]
         
         mock_process.stdout = mock_stdout
         mock_process.stderr = mock_stderr
