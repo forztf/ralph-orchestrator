@@ -19,7 +19,7 @@ class TestSecurityValidatorPaths:
 
     def test_sanitize_path_normal_path(self):
         """Normal paths should pass validation."""
-        base_dir = Path("/tmp/test_base")
+        base_dir = Path(tempfile.gettempdir()) / "test_base"
         base_dir.mkdir(parents=True, exist_ok=True)
 
         # Create a test file
