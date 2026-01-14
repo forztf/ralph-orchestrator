@@ -3,15 +3,20 @@
 
 """Tests for Ralph Orchestrator."""
 
+import asyncio
 import unittest
-from unittest.mock import patch, MagicMock
+from datetime import datetime, timedelta
+from unittest.mock import patch, MagicMock, AsyncMock
 from pathlib import Path
 import tempfile
+
+import pytest
 
 from ralph_orchestrator.orchestrator import RalphOrchestrator
 from ralph_orchestrator.metrics import Metrics, CostTracker
 from ralph_orchestrator.safety import SafetyGuard
 from ralph_orchestrator.context import ContextManager
+from ralph_orchestrator.adapters.base import ToolResponse
 
 
 class TestMetrics(unittest.TestCase):
@@ -465,6 +470,281 @@ class TestIterationTelemetry(unittest.TestCase):
             self.assertEqual(orchestrator.output_preview_length, 200)
             self.assertIsNotNone(orchestrator.iteration_stats)
             self.assertEqual(orchestrator.iteration_stats.max_preview_length, 200)
+        finally:
+            Path(prompt_file).unlink()
+
+
+class TestRateLimitHandling(unittest.TestCase):
+    """Test rate limit handling in orchestrator."""
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    def test_handle_rate_limit_with_retry_after(self, mock_gemini, mock_qchat, mock_claude):
+        """Test _handle_rate_limit processes retry_after correctly."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Create a rate limited response with retry_after in the past
+            retry_after = datetime.now() - timedelta(seconds=10)
+            response = ToolResponse(
+                success=False,
+                output="",
+                error="Rate limit exceeded",
+                rate_limited=True,
+                retry_after=retry_after
+            )
+
+            # Run the handler - should not wait since reset time passed
+            async def run_test():
+                await orchestrator._handle_rate_limit(response)
+
+            asyncio.run(run_test())
+
+            # Should have printed info about reset time passed
+            # (No exception means success)
+        finally:
+            Path(prompt_file).unlink()
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    def test_handle_rate_limit_without_retry_after(self, mock_gemini, mock_qchat, mock_claude):
+        """Test _handle_rate_limit uses default backoff when no retry_after."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Create a rate limited response without retry_after
+            response = ToolResponse(
+                success=False,
+                output="",
+                error="Rate limit exceeded",
+                rate_limited=True,
+                retry_after=None
+            )
+
+            # Mock asyncio.sleep to avoid waiting
+            async def run_test():
+                with patch('asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
+                    await orchestrator._handle_rate_limit(response)
+                    # Should have called sleep with default 60 seconds
+                    mock_sleep.assert_called_once_with(60)
+
+            asyncio.run(run_test())
+        finally:
+            Path(prompt_file).unlink()
+
+
+@pytest.mark.asyncio
+class TestRateLimitCancelledError:
+    """Test CancelledError handling in rate limit wait."""
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    async def test_handle_rate_limit_catches_cancelled_error(self, mock_gemini, mock_qchat, mock_claude):
+        """Test that _handle_rate_limit catches CancelledError during wait."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Create a rate limited response with future retry_after
+            retry_after = datetime.now() + timedelta(seconds=100)
+            response = ToolResponse(
+                success=False,
+                output="",
+                error="Rate limit exceeded",
+                rate_limited=True,
+                retry_after=retry_after
+            )
+
+            # Mock asyncio.sleep to raise CancelledError
+            async def mock_sleep_raises(*args, **kwargs):
+                raise asyncio.CancelledError()
+
+            with patch('asyncio.sleep', side_effect=mock_sleep_raises):
+                # Should not raise - CancelledError should be caught
+                await orchestrator._handle_rate_limit(response)
+                # If we get here without exception, test passes
+        finally:
+            Path(prompt_file).unlink()
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    async def test_handle_rate_limit_default_backoff_catches_cancelled_error(self, mock_gemini, mock_qchat, mock_claude):
+        """Test that default backoff in _handle_rate_limit catches CancelledError."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Create a rate limited response without retry_after
+            response = ToolResponse(
+                success=False,
+                output="",
+                error="Rate limit exceeded",
+                rate_limited=True,
+                retry_after=None
+            )
+
+            # Mock asyncio.sleep to raise CancelledError
+            async def mock_sleep_raises(*args, **kwargs):
+                raise asyncio.CancelledError()
+
+            with patch('asyncio.sleep', side_effect=mock_sleep_raises):
+                # Should not raise - CancelledError should be caught
+                await orchestrator._handle_rate_limit(response)
+                # If we get here without exception, test passes
+        finally:
+            Path(prompt_file).unlink()
+
+
+class TestRunMethodExceptionHandling(unittest.TestCase):
+    """Test exception handling in the run() method."""
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    def test_run_catches_cancelled_error(self, mock_gemini, mock_qchat, mock_claude):
+        """Test that run() catches CancelledError from async generator cleanup."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Mock arun to raise CancelledError
+            async def mock_arun_raises():
+                raise asyncio.CancelledError()
+
+            with patch.object(orchestrator, 'arun', mock_arun_raises):
+                # Should not raise - CancelledError should be caught
+                orchestrator.run()
+                # If we get here without exception, test passes
+        finally:
+            Path(prompt_file).unlink()
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    def test_run_catches_cancel_scope_runtime_error(self, mock_gemini, mock_qchat, mock_claude):
+        """Test that run() catches RuntimeError from anyio cancel scope."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Mock arun to raise RuntimeError with cancel scope message
+            async def mock_arun_raises():
+                raise RuntimeError("Attempted to exit cancel scope in a different task")
+
+            with patch.object(orchestrator, 'arun', mock_arun_raises):
+                # Should not raise - cancel scope RuntimeError should be caught
+                orchestrator.run()
+                # If we get here without exception, test passes
+        finally:
+            Path(prompt_file).unlink()
+
+    @patch('ralph_orchestrator.orchestrator.ClaudeAdapter')
+    @patch('ralph_orchestrator.orchestrator.QChatAdapter')
+    @patch('ralph_orchestrator.orchestrator.GeminiAdapter')
+    def test_run_reraises_other_runtime_errors(self, mock_gemini, mock_qchat, mock_claude):
+        """Test that run() handles other RuntimeErrors by trying alternate loop."""
+        mock_claude_instance = MagicMock()
+        mock_claude_instance.available = True
+        mock_claude.return_value = mock_claude_instance
+
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.md', delete=False) as f:
+            f.write("# Test Task")
+            prompt_file = f.name
+
+        try:
+            orchestrator = RalphOrchestrator(
+                prompt_file_or_config=prompt_file,
+                primary_tool="claude",
+            )
+
+            # Track calls to arun
+            call_count = 0
+
+            async def mock_arun():
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    # First call - simulate "no running loop" scenario
+                    raise RuntimeError("no running event loop")
+                # Second call completes normally
+                return
+
+            with patch.object(orchestrator, 'arun', mock_arun):
+                with patch('asyncio.get_event_loop') as mock_get_loop:
+                    mock_loop = MagicMock()
+                    mock_loop.run_until_complete = MagicMock(return_value=None)
+                    mock_get_loop.return_value = mock_loop
+                    
+                    orchestrator.run()
+                    
+                    # Should have tried to use existing loop
+                    mock_get_loop.assert_called_once()
         finally:
             Path(prompt_file).unlink()
 

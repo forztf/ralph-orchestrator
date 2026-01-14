@@ -335,6 +335,7 @@ class TestConcurrencyAndThreadSafety:
 class TestResourceManagement:
     """Test resource management and cleanup."""
     
+    @pytest.mark.skipif(os.name == "nt", reason="fcntl is Unix-only")
     def test_pipe_non_blocking_setup(self):
         """Test non-blocking pipe setup."""
         adapter = KiroAdapter()
