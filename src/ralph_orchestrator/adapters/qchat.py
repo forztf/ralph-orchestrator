@@ -387,8 +387,17 @@ class QChatAdapter(ToolAdapter):
             )
 
     def _make_non_blocking(self, pipe):
-        """Make a pipe non-blocking to prevent deadlock."""
-        if not pipe or fcntl is None:
+        """Make a pipe non-blocking to prevent deadlock.
+
+        On Unix we use `fcntl` + `O_NONBLOCK`.
+        On Windows there is no `fcntl`; we fall back to a no-op. The read loop
+        already guards against blocking by using timeouts/terminate paths.
+        """
+        if not pipe:
+            return
+
+        # Unix-only path
+        if fcntl is None:
             return
 
         try:

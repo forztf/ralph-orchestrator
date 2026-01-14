@@ -265,201 +265,232 @@ class ClaudeAdapter(ToolAdapter):
             output_chunks = []
             tokens_used = 0
             chunk_count = 0
-            rate_limit_response = None  # Track rate limit to handle after loop exits cleanly
+            rate_limit_detected = False  # Track if rate limit occurred
+            rate_limit_error_message = None
+            rate_limit_retry_after = None
             
             # Use one-shot query for simpler execution
             if self.verbose:
                 logger.debug("Starting Claude SDK query...")
                 self._console.print_header("CLAUDE PROCESSING")
             
-            # Wrap in try/except to handle anyio cancel scope cleanup issues
-            # when breaking out of the async generator early (e.g., on rate limit)
-            try:
-                async for message in query(prompt=prompt, options=options):
-                    chunk_count += 1
-                    msg_type = type(message).__name__
-                    
-                    if self.verbose:
-                        print(f"\n[DEBUG: Received {msg_type}]", flush=True)
-                        logger.debug(f"Received message type: {msg_type}")
-                    
-                    # Handle different message types
-                    if msg_type == 'AssistantMessage':
-                        # Extract content from AssistantMessage
-                        if hasattr(message, 'content') and message.content:
-                            for content_block in message.content:
-                                block_type = type(content_block).__name__
-                                
-                                if hasattr(content_block, 'text'):
-                                    # TextBlock
-                                    text = content_block.text
-                                    
-                                    # Check for rate limit error in message content
-                                    rate_limit_info = self._parse_rate_limit_error(text)
-                                    if rate_limit_info:
-                                        retry_after, error_message = rate_limit_info
-                                        logger.warning(f"Rate limit detected in message. Reset at: {retry_after}")
-                                        # Don't return directly - set response and break to allow async generator cleanup
-                                        rate_limit_response = ToolResponse(
-                                            success=False,
-                                            output="",
-                                            error=error_message,
-                                            rate_limited=True,
-                                            retry_after=retry_after
-                                        )
-                                        break
-                                    
-                                    output_chunks.append(text)
-
-                                    if self.verbose and text:
-                                        self._console.print_message(text)
-                                        logger.debug(f"Received assistant text: {len(text)} characters")
-                                
-                                elif block_type == 'ToolUseBlock':
-                                    if self.verbose:
-                                        tool_name = getattr(content_block, 'name', 'unknown')
-                                        tool_id = getattr(content_block, 'id', 'unknown')
-                                        tool_input = getattr(content_block, 'input', {})
-
-                                        self._console.print_separator()
-                                        self._console.print_status(f"TOOL USE: {tool_name}", style="cyan bold")
-                                        self._console.print_info(f"ID: {tool_id[:12]}...")
-
-                                        if tool_input:
-                                            self._console.print_info("Input Parameters:")
-                                            for key, value in tool_input.items():
-                                                value_str = str(value)
-                                                if len(value_str) > 100:
-                                                    value_str = value_str[:97] + "..."
-                                                self._console.print_info(f"  - {key}: {value_str}")
-
-                                        logger.debug(f"Tool use detected: {tool_name} (id: {tool_id[:8]}...)")
-                                        if hasattr(content_block, 'input'):
-                                            logger.debug(f"  Tool input: {content_block.input}")
-                                
-                                else:
-                                    if self.verbose:
-                                        logger.debug(f"Unknown content block type: {block_type}")
-                            
-                            # Break outer loop if rate limited
-                            if rate_limit_response:
-                                break
-                    
-                    # Break outer loop if rate limited
-                    if rate_limit_response:
-                        break
-                    
-                    elif msg_type == 'ResultMessage':
-                        # ResultMessage contains final result and usage stats
-                        if hasattr(message, 'result'):
-                            # Don't append result - it's usually a duplicate of assistant message
-                            if self.verbose:
-                                logger.debug(f"Result message received: {len(str(message.result))} characters")
+            # Wrap query execution in a task to ensure cancel scope lifecycle consistency
+            async def _execute_query():
+                """Execute query in dedicated task for proper cancel scope management."""
+                nonlocal output_chunks, tokens_used, chunk_count
+                nonlocal rate_limit_detected, rate_limit_error_message, rate_limit_retry_after
+                
+                try:
+                    async for message in query(prompt=prompt, options=options):
+                        chunk_count += 1
+                        msg_type = type(message).__name__
                         
-                        # Extract token usage from ResultMessage
-                        if hasattr(message, 'usage'):
-                            usage = message.usage
-                            if isinstance(usage, dict):
-                                tokens_used = usage.get('input_tokens', 0) + usage.get('output_tokens', 0)
-                            else:
-                                tokens_used = getattr(usage, 'total_tokens', 0)
+                        if self.verbose:
+                            print(f"\n[DEBUG: Received {msg_type}]", flush=True)
+                            logger.debug(f"Received message type: {msg_type}")
+                        
+                        # Handle different message types
+                        if msg_type == 'AssistantMessage':
+                            # Extract content from AssistantMessage
+                            if hasattr(message, 'content') and message.content:
+                                for content_block in message.content:
+                                    block_type = type(content_block).__name__
+                                    
+                                    if hasattr(content_block, 'text'):
+                                        # TextBlock
+                                        text = content_block.text
+                                        
+                                        # Check for rate limit error in message content
+                                        # DON'T break - collect all messages then handle rate limit after loop
+                                        rate_limit_info = self._parse_rate_limit_error(text)
+                                        if rate_limit_info:
+                                            retry_after, error_message = rate_limit_info
+                                            logger.warning(f"Rate limit detected in message. Reset at: {retry_after}")
+                                            rate_limit_detected = True
+                                            rate_limit_retry_after = retry_after
+                                            rate_limit_error_message = error_message
+                                            # Continue consuming the async generator to allow proper cleanup
+                                        
+                                        output_chunks.append(text)
+
+                                        if self.verbose and text and not rate_limit_detected:
+                                            self._console.print_message(text)
+                                            logger.debug(f"Received assistant text: {len(text)} characters")
+                                    
+                                    elif block_type == 'ToolUseBlock':
+                                        if self.verbose:
+                                            tool_name = getattr(content_block, 'name', 'unknown')
+                                            tool_id = getattr(content_block, 'id', 'unknown')
+                                            tool_input = getattr(content_block, 'input', {})
+
+                                            self._console.print_separator()
+                                            self._console.print_status(f"TOOL USE: {tool_name}", style="cyan bold")
+                                            self._console.print_info(f"ID: {tool_id[:12]}...")
+
+                                            if tool_input:
+                                                self._console.print_info("Input Parameters:")
+                                                for key, value in tool_input.items():
+                                                    value_str = str(value)
+                                                    if len(value_str) > 100:
+                                                        value_str = value_str[:97] + "..."
+                                                    self._console.print_info(f"  - {key}: {value_str}")
+
+                                            logger.debug(f"Tool use detected: {tool_name} (id: {tool_id[:8]}...)")
+                                            if hasattr(content_block, 'input'):
+                                                logger.debug(f"  Tool input: {content_block.input}")
+                                    
+                                    else:
+                                        if self.verbose:
+                                            logger.debug(f"Unknown content block type: {block_type}")
+                        
+                        elif msg_type == 'ResultMessage':
+                            # ResultMessage contains final result and usage stats
+                            if hasattr(message, 'result'):
+                                # Don't append result - it's usually a duplicate of assistant message
+                                if self.verbose:
+                                    logger.debug(f"Result message received: {len(str(message.result))} characters")
+                            
+                            # Extract token usage from ResultMessage
+                            if hasattr(message, 'usage'):
+                                usage = message.usage
+                                if isinstance(usage, dict):
+                                    tokens_used = usage.get('input_tokens', 0) + usage.get('output_tokens', 0)
+                                else:
+                                    tokens_used = getattr(usage, 'total_tokens', 0)
+                                if self.verbose:
+                                    logger.debug(f"Token usage: {tokens_used} tokens")
+                        
+                        elif msg_type == 'SystemMessage':
+                            # SystemMessage is initialization data, skip it
                             if self.verbose:
-                                logger.debug(f"Token usage: {tokens_used} tokens")
-                    
-                    elif msg_type == 'SystemMessage':
-                        # SystemMessage is initialization data, skip it
-                        if self.verbose:
-                            logger.debug("System initialization message received")
-                    
-                    elif msg_type == 'UserMessage':
-                        if self.verbose:
-                            logger.debug("User message (tool result) received")
+                                logger.debug("System initialization message received")
+                        
+                        elif msg_type == 'UserMessage':
+                            if self.verbose:
+                                logger.debug("User message (tool result) received")
 
-                            if hasattr(message, 'content'):
-                                content = message.content
-                                if isinstance(content, list):
-                                    for content_item in content:
-                                        if hasattr(content_item, '__class__'):
-                                            item_type = content_item.__class__.__name__
-                                            if item_type == 'ToolResultBlock':
-                                                tool_use_id = getattr(content_item, 'tool_use_id', 'unknown')
-                                                result_content = getattr(content_item, 'content', None)
-                                                is_error = getattr(content_item, 'is_error', False)
+                                if hasattr(message, 'content'):
+                                    content = message.content
+                                    if isinstance(content, list):
+                                        for content_item in content:
+                                            if hasattr(content_item, '__class__'):
+                                                item_type = content_item.__class__.__name__
+                                                if item_type == 'ToolResultBlock':
+                                                    tool_use_id = getattr(content_item, 'tool_use_id', 'unknown')
+                                                    result_content = getattr(content_item, 'content', None)
+                                                    is_error = getattr(content_item, 'is_error', False)
 
-                                                self._console.print_separator()
-                                                self._console.print_status("TOOL RESULT", style="yellow bold")
-                                                self._console.print_info(f"For Tool ID: {tool_use_id[:12]}...")
+                                                    self._console.print_separator()
+                                                    self._console.print_status("TOOL RESULT", style="yellow bold")
+                                                    self._console.print_info(f"For Tool ID: {tool_use_id[:12]}...")
 
-                                                if is_error:
-                                                    self._console.print_error("Status: ERROR")
-                                                else:
-                                                    self._console.print_success("Status: Success")
+                                                    if is_error:
+                                                        self._console.print_error("Status: ERROR")
+                                                    else:
+                                                        self._console.print_success("Status: Success")
 
-                                                if result_content:
-                                                    self._console.print_info("Output:")
-                                                    if isinstance(result_content, str):
-                                                        if len(result_content) > 500:
-                                                            self._console.print_message(f"  {result_content[:497]}...")
-                                                        else:
-                                                            self._console.print_message(f"  {result_content}")
-                                                    elif isinstance(result_content, list):
-                                                        for item in result_content[:3]:
-                                                            self._console.print_info(f"  - {item}")
-                                                        if len(result_content) > 3:
-                                                            self._console.print_info(f"  ... and {len(result_content) - 3} more items")
-                    
-                    elif msg_type == 'ToolResultMessage':
-                        if self.verbose:
-                            logger.debug("Tool result message received")
+                                                    if result_content:
+                                                        self._console.print_info("Output:")
+                                                        if isinstance(result_content, str):
+                                                            if len(result_content) > 500:
+                                                                self._console.print_message(f"  {result_content[:497]}...")
+                                                            else:
+                                                                self._console.print_message(f"  {result_content}")
+                                                        elif isinstance(result_content, list):
+                                                            for item in result_content[:3]:
+                                                                self._console.print_info(f"  - {item}")
+                                                            if len(result_content) > 3:
+                                                                self._console.print_info(f"  ... and {len(result_content) - 3} more items")
+                        
+                        elif msg_type == 'ToolResultMessage':
+                            if self.verbose:
+                                logger.debug("Tool result message received")
 
-                            self._console.print_separator()
-                            self._console.print_status("TOOL RESULT MESSAGE", style="yellow bold")
+                                self._console.print_separator()
+                                self._console.print_status("TOOL RESULT MESSAGE", style="yellow bold")
 
-                            if hasattr(message, 'tool_use_id'):
-                                self._console.print_info(f"Tool ID: {message.tool_use_id[:12]}...")
+                                if hasattr(message, 'tool_use_id'):
+                                    self._console.print_info(f"Tool ID: {message.tool_use_id[:12]}...")
 
-                            if hasattr(message, 'content'):
-                                content = message.content
-                                if content:
-                                    self._console.print_info("Content:")
-                                    if isinstance(content, str):
-                                        if len(content) > 500:
-                                            self._console.print_message(f"  {content[:497]}...")
-                                        else:
-                                            self._console.print_message(f"  {content}")
-                                    elif isinstance(content, list):
-                                        for item in content[:3]:
-                                            self._console.print_info(f"  - {item}")
-                                        if len(content) > 3:
-                                            self._console.print_info(f"  ... and {len(content) - 3} more items")
+                                if hasattr(message, 'content'):
+                                    content = message.content
+                                    if content:
+                                        self._console.print_info("Content:")
+                                        if isinstance(content, str):
+                                            if len(content) > 500:
+                                                self._console.print_message(f"  {content[:497]}...")
+                                            else:
+                                                self._console.print_message(f"  {content}")
+                                        elif isinstance(content, list):
+                                            for item in content[:3]:
+                                                self._console.print_info(f"  - {item}")
+                                            if len(content) > 3:
+                                                self._console.print_info(f"  ... and {len(content) - 3} more items")
 
-                            if hasattr(message, 'is_error') and message.is_error:
-                                self._console.print_error("Error: True")
-                    
-                    elif hasattr(message, 'text'):
-                        chunk_text = message.text
-                        output_chunks.append(chunk_text)
-                        if self.verbose:
-                            self._console.print_message(chunk_text)
-                            logger.debug(f"Received text chunk {chunk_count}: {len(chunk_text)} characters")
+                                if hasattr(message, 'is_error') and message.is_error:
+                                    self._console.print_error("Error: True")
+                        
+                        elif hasattr(message, 'text'):
+                            chunk_text = message.text
+                            output_chunks.append(chunk_text)
+                            if self.verbose:
+                                self._console.print_message(chunk_text)
+                                logger.debug(f"Received text chunk {chunk_count}: {len(chunk_text)} characters")
 
-                    elif isinstance(message, str):
-                        output_chunks.append(message)
-                        if self.verbose:
-                            self._console.print_message(message)
-                            logger.debug(f"Received string chunk {chunk_count}: {len(message)} characters")
-                    
+                        elif isinstance(message, str):
+                            output_chunks.append(message)
+                            if self.verbose:
+                                self._console.print_message(message)
+                                logger.debug(f"Received string chunk {chunk_count}: {len(message)} characters")
+                        
+                        else:
+                            if self.verbose:
+                                logger.debug(f"Unknown message type {msg_type}: {message}")
+                
+                except Exception as e:
+                    # When rate limit is detected, Claude CLI process exits with code 1
+                    # This is expected - don't raise if we already detected rate limit
+                    error_str = str(e)
+                    if rate_limit_detected and ("exit code 1" in error_str or "exit code: 1" in error_str):
+                        logger.debug(f"Claude CLI exited after rate limit (expected): {e}")
+                        # Stop consuming generator - the process has exited, just return
+                        return  # Exit the async generator consumption gracefully
                     else:
-                        if self.verbose:
-                            logger.debug(f"Unknown message type {msg_type}: {message}")
-            except (RuntimeError, asyncio.CancelledError) as cleanup_error:
-                # Handle anyio cancel scope cleanup issues when breaking out early
-                # This can happen when we detect rate limit and break from the async generator
-                logger.debug(f"Async generator cleanup error (expected on rate limit): {cleanup_error}")
+                        # Unexpected error - log and re-raise
+                        logger.debug(f"Error during message processing: {e}")
+                        raise  # Re-raise to be handled by outer try/except
             
-            # Return rate limit response if detected (after async generator cleanup)
-            if rate_limit_response:
-                return rate_limit_response
+            # Execute query in dedicated task for proper cancel scope lifecycle
+            try:
+                await _execute_query()
+            except (RuntimeError, asyncio.CancelledError) as cleanup_error:
+                # Handle expected async generator cleanup errors from early break
+                if 'cancel scope' in str(cleanup_error):
+                    logger.debug(f"Async generator cleanup completed with expected error: {cleanup_error}")
+                elif rate_limit_detected:
+                    # If rate limit was detected, cleanup errors are expected
+                    logger.debug(f"Cleanup after rate limit detection (expected): {cleanup_error}")
+                else:
+                    raise  # Re-raise unexpected errors
+            except Exception as e:
+                # Catch "exit code 1" errors that occur after rate limit detection
+                error_str = str(e)
+                if rate_limit_detected and ("exit code 1" in error_str or "exit code: 1" in error_str):
+                    logger.debug(f"Claude CLI process exited after rate limit (expected): {e}")
+                    # This is expected when rate limit occurs - continue to return rate limit response
+                else:
+                    raise  # Re-raise unexpected errors
+            
+            # Handle rate limit AFTER async generator has been properly consumed/cleaned up
+            if rate_limit_detected:
+                logger.warning(f"Rate limit detected. Reset at: {rate_limit_retry_after}")
+                return ToolResponse(
+                    success=False,
+                    output="",
+                    error=rate_limit_error_message or "API rate limit exceeded",
+                    rate_limited=True,
+                    retry_after=rate_limit_retry_after
+                )
             
             # Combine output
             output = ''.join(output_chunks)
@@ -508,10 +539,20 @@ class ClaudeAdapter(ToolAdapter):
                 error=str(error_msg)
             )
         except Exception as e:
-            # Check if this is a user-initiated cancellation (SIGINT = exit code -2)
+            # Check if this is a user-initiated cancellation
             error_str = str(e)
-            if "exit code -2" in error_str or "exit code: -2" in error_str:
-                logger.debug("Claude execution cancelled by user")
+            
+            # Windows: exit code 3221225786 (0xC000013A) = STATUS_CONTROL_C_EXIT (Ctrl+C)
+            # Unix/Linux: exit code -2 = SIGINT
+            user_cancel_codes = [
+                "exit code -2",
+                "exit code: -2", 
+                "exit code 3221225786",
+                "exit code: 3221225786"
+            ]
+            
+            if any(code in error_str for code in user_cancel_codes):
+                logger.info("Claude execution cancelled by user (Ctrl+C)")
                 return ToolResponse(
                     success=False,
                     output="",

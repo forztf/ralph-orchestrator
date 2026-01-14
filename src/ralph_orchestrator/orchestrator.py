@@ -383,10 +383,21 @@ class RalphOrchestrator:
         # Create event loop if needed and run async version
         try:
             asyncio.run(self.arun())
-        except RuntimeError:
-            # If loop already exists, use it
-            loop = asyncio.get_event_loop()
-            loop.run_until_complete(self.arun())
+        except asyncio.CancelledError:
+            # Handle CancelledError from async generator cleanup during shutdown
+            # This can happen when Claude SDK's anyio cancel scope cleanup runs
+            logger.debug("Main loop cancelled during shutdown, exiting gracefully")
+        except RuntimeError as e:
+            # Check if this is an anyio cancel scope error from async generator cleanup
+            if "cancel scope" in str(e).lower():
+                logger.debug(f"Async generator cleanup error during shutdown: {e}")
+            else:
+                # If loop already exists, use it
+                loop = asyncio.get_event_loop()
+                try:
+                    loop.run_until_complete(self.arun())
+                except asyncio.CancelledError:
+                    logger.debug("Main loop cancelled during shutdown")
     
     def set_async_logger(self, async_logger) -> None:
         """Set the AsyncFileLogger for emergency shutdown during signal handling.
@@ -589,6 +600,12 @@ class RalphOrchestrator:
             await self._handle_rate_limit(response)
             return False  # Mark iteration as failed, will retry after wait
         
+        # Check for user cancellation (Ctrl+C) - exit gracefully
+        if not response.success and response.error and "cancelled by user" in response.error.lower():
+            logger.info("User cancelled execution, initiating graceful shutdown")
+            self.stop_requested = True
+            return False  # Exit without reporting as failure
+        
         if not response.success and len(self.adapters) > 1 and not self.stop_requested:
             # Try fallback adapters (skip if shutdown requested)
             for name, adapter in self.adapters.items():
@@ -674,28 +691,43 @@ class RalphOrchestrator:
             wait_seconds = (retry_after - now).total_seconds()
             
             if wait_seconds > 0:
-                self.console.print_info(f"\u23f3 \u9650\u989d\u5c06\u5728 {retry_after.strftime('%Y-%m-%d %H:%M:%S')} \u91cd\u7f6e")
-                self.console.print_info(f"\u7b49\u5f85 {int(wait_seconds)} \u79d2\u540e\u81ea\u52a8\u6062\u590d...")
+                self.console.print_info(f"⏳ 限额将在 {retry_after.strftime('%Y-%m-%d %H:%M:%S')} 重置")
+                self.console.print_info(f"等待 {int(wait_seconds)} 秒后自动恢复...")
                 
-                # Countdown display - update every 10 seconds
-                while wait_seconds > 0 and not self.stop_requested:
-                    mins, secs = divmod(int(wait_seconds), 60)
-                    hours, mins = divmod(mins, 60)
+                # Countdown display - use ANSI escape sequences for reliable line refresh
+                import sys
+                try:
+                    while wait_seconds > 0 and not self.stop_requested:
+                        mins, secs = divmod(int(wait_seconds), 60)
+                        hours, mins = divmod(mins, 60)
+                        
+                        if hours > 0:
+                            time_str = f"{hours:02d}:{mins:02d}:{secs:02d}"
+                        else:
+                            time_str = f"{mins:02d}:{secs:02d}"
+                        
+                        # Use ANSI escape: \r (carriage return) + clear to end of line
+                        # \033[K clears from cursor to end of line
+                        sys.stdout.write(f"\r⏱️  剩余等待时间: {time_str} \033[K")
+                        sys.stdout.flush()
+                        
+                        # Sleep for 1 second
+                        await asyncio.sleep(1)
+                        wait_seconds -= 1
                     
-                    if hours > 0:
-                        time_str = f"{hours:02d}:{mins:02d}:{secs:02d}"
-                    else:
-                        time_str = f"{mins:02d}:{secs:02d}"
+                    # Move to new line after countdown
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
                     
-                    self.console.print_info(f"\u23f1\ufe0f  \u5269\u4f59\u7b49\u5f85\u65f6\u95f4: {time_str}")
-                    
-                    # Sleep for shorter interval as we get closer to reset
-                    sleep_time = min(10, wait_seconds)
-                    await asyncio.sleep(sleep_time)
-                    wait_seconds -= sleep_time
+                except asyncio.CancelledError:
+                    # Ensure we're on a new line
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    logger.debug("Rate limit wait interrupted by CancelledError, will retry")
+                    return
                 
                 if not self.stop_requested:
-                    self.console.print_success("\u2705 \u9650\u989d\u5df2\u91cd\u7f6e\uff0c\u6062\u590d\u8fed\u4ee3...")
+                    self.console.print_success("✅ 限额已重置，恢复迭代...")
             else:
                 # Reset time already passed
                 self.console.print_info("\u91cd\u7f6e\u65f6\u95f4\u5df2\u8fc7\uff0c\u7acb\u5373\u91cd\u8bd5...")
@@ -703,7 +735,11 @@ class RalphOrchestrator:
             # No retry_after time - use default backoff
             default_wait = 60
             self.console.print_info(f"\u672a\u77e5\u91cd\u7f6e\u65f6\u95f4\uff0c\u7b49\u5f85 {default_wait} \u79d2\u540e\u91cd\u8bd5...")
-            await asyncio.sleep(default_wait)
+            try:
+                await asyncio.sleep(default_wait)
+            except asyncio.CancelledError:
+                logger.debug("Default backoff wait interrupted by CancelledError")
+                return
     
     def _handle_error(self, error: Exception):
         """Handle iteration error."""
